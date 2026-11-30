@@ -1,0 +1,13 @@
+.git
+.venv
+.private
+.local
+.env
+.env.*
+**/__pycache__
+**/*.pyc
+docs
+tests
+practice
+.pytest_cache
+.ruff_cache
