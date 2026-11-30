@@ -138,11 +138,11 @@ NGINX의 `/v1/ws/world` 101 응답 로그에서 서로 다른 두 게임 upstrea
 
 ### 화면 증거
 
-![접수 확인 중에도 이동하는 두 플레이어](../screenshots/game-backend-separation/pending-desktop.png)
+![접수 확인 중에도 이동하는 두 플레이어](../../screenshots/game-backend-separation/pending-desktop.png)
 
-![트랜잭션 완료 후 아이템 표시](../screenshots/game-backend-separation/completed-desktop.png)
+![트랜잭션 완료 후 아이템 표시](../../screenshots/game-backend-separation/completed-desktop.png)
 
-[390 px 화면](../screenshots/game-backend-separation/mobile-390.png)
+[390 px 화면](../../screenshots/game-backend-separation/mobile-390.png)
 
 ### 확인하지 않은 범위
 

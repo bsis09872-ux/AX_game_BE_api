@@ -77,38 +77,35 @@ _※ 다만 낚시터(world)는 외부에서 따로 만든 게임 클라이언�
 AX_game_BE_api/
 ├─ src/
 │  ├─ auth/ users/ inventory/ auction/ wallet/   # 도메인 (각각 4계층)
-│  ├─ world/                                      # 낚시터 (외부 작업본 통합, 4계층)
-│  ├─ client/                                     # 낚시터 화면·API 조립 (계층 없음)
+│  ├─ game_server/                                # 게임 WebSocket, Redis 월드와 명령 전달
+│  ├─ game_backend/                               # 내부 인증 API, 영구 접수와 보상 처리
+│  ├─ world/                                      # 공용 월드 규칙과 분리 전 구현 보존
+│  ├─ client/                                     # 낚시터 화면 조립
 │  ├─ shared/                                     # 공통 예외, 로그, HTTP 미들웨어, 아이템 이미지
 │  ├─ templates/                                  # Jinja2 화면
 │  ├─ static/                                     # JS, CSS, 이미지, 폰트
-│  ├─ main.py                                     # 라우터 등록, 앱 시작·종료
+│  ├─ main.py                                     # 업무 FastAPI와 영구 명령 처리기
+│  ├─ game_main.py                                # 독립 게임 서버 진입점
 │  └─ database.py                                 # DB 연결
 ├─ scripts/                                       # 검증·마이그레이션 스크립트
-├─ docs/                                          # 구조 안내와 화면 캡처
+├─ docs/                                          # 기획, 요청 흐름, 기술, 실행, 검증과 화면
+├─ compose.yaml                                   # 로컬 게임 서버 2개와 업무 API, 저장소
 ├─ .env.example                                   # 환경변수 예시
 └─ pyproject.toml
 ```
 
-도메인끼리는 이렇게 연결됩니다.
+현재 작업 브랜치의 실행 구성은 다음과 같습니다. 게임 서버는 업무 도메인을 직접 호출하지 않고 내부 HTTP로 인증과 지급을 요청합니다.
 
 ```mermaid
 flowchart LR
-    C["클라이언트<br/>웹 화면 · 게임(Phaser)"] --> A["auction<br/>매물 · 입찰 · 마감 정산"]
-    C --> I["inventory<br/>아이템 · 소유 이력"]
-    C --> U["auth · users<br/>로그인 · 회원"]
-    C --> W["wallet<br/>잔액 · 정산"]
-    C --> G["world<br/>낚시터"]
-    A -.->|"계약 + 어댑터"| I
-    A -.->|"계약 + 어댑터"| W
-    A -.->|"계약 + 어댑터"| U
-    I -.->|"토큰·역할 확인"| U
-    G -->|"직접 호출 (예외)"| I
-    G -->|"직접 호출 (예외)"| U
-    A & I & U & W & G --> DB[("PostgreSQL")]
+    C["클라이언트: 웹 화면과 게임"] <-->|"WebSocket: 이동과 낚시"| G["게임 서버 A / B"]
+    C <-->|"HTTP: 로그인과 가방, 경매, 지갑"| A["업무 FastAPI"]
+    G <--> R[("Redis: 공유 월드와 전송 대기")]
+    G <-->|"내부 HTTP: 인증, 접수, 결과 조회"| A
+    A --> DB[("PostgreSQL: 계정, 인벤토리, 명령 결과")]
 ```
 
-_※ 폴더별 역할과 협업 규칙은 [프로젝트 구조 안내](docs/project-structure.md)를, 도메인별 설계와 구현 현황은 각 도메인의 README를 참고해주세요._  
+_※ [전체 문서 목록](docs/README.md)에서 문서를 찾을 수 있습니다. 폴더별 역할과 협업 규칙은 [프로젝트 구조 안내](docs/project-structure.md)를, 도메인별 설계와 구현 현황은 각 도메인의 README를 참고해주세요._
 _※ 낚시 화면과 서버 연결은 [클라이언트 README](src/client/README.md), CORS와 요청 로그 설정은 [공통 미들웨어 문서](src/shared/core/README.md)를 확인합니다._
 
 ## 화면 미리보기
@@ -123,7 +120,7 @@ _※ 낚시 화면과 서버 연결은 [클라이언트 README](src/client/READM
 
 ## 실행 방법
 
-이 브랜치는 기존 프로젝트를 확장한 게임 서버 분리 구현입니다. `feature/coco/game-backend-separation`에만 유지하며 main PR이나 병합을 하지 않습니다. [기획 명세](docs/game-backend-separation/README.md), [기술 명세와 실행 구성](docs/game-backend-separation/technical-spec.md), [실제 검증 기록](docs/game-backend-separation/verification.md)을 함께 확인합니다.
+이 브랜치는 기존 프로젝트를 확장한 게임 서버 분리 구현입니다. `feature/coco/game-backend-separation`에만 유지하며 main PR이나 병합을 하지 않습니다. [분리 문서 목록](docs/game-backend-separation/README.md), [인증과 지급 흐름](docs/game-backend-separation/flows/README.md), [상세 실행 안내](docs/game-backend-separation/operations/local-run.md), [실제 검증 기록](docs/game-backend-separation/verification/results.md)을 함께 확인합니다.
 
 Docker Desktop과 uv를 준비하고 저장소 루트에서 실행합니다. 업무 FastAPI, 게임 서버 두 개, Redis, PostgreSQL과 NGINX를 함께 실행합니다.
 
@@ -144,4 +141,4 @@ docker compose --env-file .private/game-local.env exec -T backend /app/.venv/bin
 | `http://127.0.0.1:18080/auctions` | 기존 경매 화면 |
 | `http://127.0.0.1:18080/docs` | 공개 API 문서 |
 
-종료할 때는 `docker compose --env-file .private/game-local.env down`을 사용합니다. DB와 Redis, 업로드 이미지 볼륨은 보존됩니다. Python 프로세스로 직접 실행하는 방법과 비밀 설정, 업데이트 및 데이터 복구 조건은 기술 명세에 설명합니다. 운영 배포는 수행하지 않았습니다.
+종료할 때는 `docker compose --env-file .private/game-local.env down`을 사용합니다. DB와 Redis, 업로드 이미지 볼륨은 보존됩니다. Python 프로세스로 직접 실행하는 방법과 비밀 설정, 업데이트 및 데이터 복구 조건은 [로컬 실행과 데이터 복구](docs/game-backend-separation/operations/local-run.md)에 설명합니다. 운영 배포는 수행하지 않았습니다.

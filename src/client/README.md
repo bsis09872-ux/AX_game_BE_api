@@ -1,6 +1,6 @@
 # 낚시 클라이언트와 분리 서버
 
-업무 FastAPI가 게임 화면과 로그인, 가방, 경매와 지갑을 제공합니다. 게임의 양방향 통신은 별도 `game_main:app`으로 연결하며 여러 게임 서버가 Redis의 월드를 공유합니다. [전체 실행과 기술 명세](../../docs/game-backend-separation/technical-spec.md), [기획과 범위](../../docs/game-backend-separation/README.md)를 기준으로 합니다.
+업무 FastAPI가 게임 화면과 로그인, 가방, 경매와 지갑을 제공합니다. 게임의 양방향 통신은 별도 `game_main:app`으로 연결하며 여러 게임 서버가 Redis의 월드를 공유합니다. [분리 문서 목록](../../docs/game-backend-separation/README.md)에서 기획과 기술 명세를 찾을 수 있으며, [요청과 복구 흐름](../../docs/game-backend-separation/flows/README.md)과 [로컬 실행 안내](../../docs/game-backend-separation/operations/local-run.md)를 함께 확인합니다.
 
 ## 실행과 조작
 
@@ -47,7 +47,7 @@ uv run --frozen python scripts/verify-game-separation.py
 uv run --frozen --with playwright python scripts/verify-game-browser.py
 ```
 
-DB/Redis 검증은 별도 로컬 QA 서비스를 요구합니다. 설정과 실제 수행 결과는 [검증 기록](../../docs/game-backend-separation/verification.md)에 있습니다. 과거 `verify-game-integration.py`는 분리 전 HTTP 게임 계약을 검증하므로 현재 분리 검증에 사용하지 않습니다. 방 정원 30명은 코드 제한값이며 수용 성능을 보장하는 부하 시험 결과가 아닙니다.
+DB/Redis 검증은 별도 로컬 QA 서비스를 요구합니다. 설정과 실제 수행 결과는 [검증 기록](../../docs/game-backend-separation/verification/results.md)에 있습니다. 과거 `verify-game-integration.py`는 분리 전 HTTP 게임 계약을 검증하므로 현재 분리 검증에 사용하지 않습니다. 방 정원 30명은 코드 제한값이며 수용 성능을 보장하는 부하 시험 결과가 아닙니다.
 
 ## 리소스 출처
 

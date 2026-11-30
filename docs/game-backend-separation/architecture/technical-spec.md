@@ -1,6 +1,6 @@
 # 게임 서버와 FastAPI 분리 기술 명세
 
-기준일: 2026-11-30. 상태: 구현 기준 명세. 사용자 확정 범위는 [기획 명세](README.md)를 따른다. Redis 공유 상태와 내부 HTTP, PostgreSQL 영구 접수를 기준으로 구현한다. 아직 실행 검증을 마친 계약은 아니다.
+기준일: 2026-11-30. 상태: 로컬 구현과 실행 검증 완료. 사용자 확정 범위는 [기획 명세](../planning/product-spec.md)를 따른다. Redis 공유 상태와 내부 HTTP, PostgreSQL 영구 접수를 기준으로 구현했다. 실제 수행한 검사와 운영 배포, 고가용성, 대규모 부하 시험 등 미검증 범위는 [검증 결과](../verification/results.md)에 구분한다.
 
 ## 책임과 의존 방향
 
@@ -13,7 +13,7 @@ flowchart LR
     G1 <-->|내부 HTTP| A[업무 FastAPI]
     G2 <-->|내부 HTTP| A
     A --> D[(PostgreSQL)]
-    W[업무 처리기] --> D
+    W["업무 FastAPI 내부 asyncio task<br/>명령 처리기"] --> D
 ```
 
 | 구성 | 소유하는 책임 | 접근 범위 |
@@ -26,6 +26,8 @@ flowchart LR
 | PostgreSQL | 계정, 인벤토리와 업무 처리의 확정 기록 | FastAPI와 업무 처리기만 직접 접근 |
 
 게임 서버는 SQLAlchemy 세션, 업무 ORM 모델이나 인벤토리 저장소를 import하지 않는다. FastAPI는 클라이언트가 보낸 아이템 종류, 수량이나 가격을 신뢰해 그대로 지급하지 않는다. 게임 서버가 검증한 낚시 성립 사실을 받아 기존 인벤토리의 보상 선택과 지급 규칙을 실행한다.
+
+업무 처리기는 별도 서비스가 아니라 업무 FastAPI 프로세스의 수명에 맞춰 시작하고 종료하는 비동기 task다.
 
 ## 여러 게임 서버의 월드 공유
 
@@ -96,7 +98,7 @@ Redis를 공유 월드 저장소로 사용한다. PostgreSQL에 실시간 위치
 | 클라이언트 → 게임 | `command.ack` | 최종 결과를 클라이언트가 실제 수신했음을 확인 |
 | 양방향 | `ping`, `pong`, `error` | 생존 확인과 명시적 오류 |
 
-게임 서버는 한 명령의 FastAPI 처리를 기다리는 동안 다른 플레이어의 이동과 상태 전파를 중단하지 않는다. `submitting`은 Redis에 재전송 기록을 만든 상태, `pending`은 PostgreSQL 영구 접수 완료이며 두 상태 모두 아이템 지급 완료가 아니다. `succeeded`의 결과만 지급 완료로 표시한다.
+게임 서버는 한 명령의 FastAPI 처리를 기다리는 동안 다른 플레이어의 이동과 상태 전파를 중단하지 않는다. `submitting`은 Redis에 재전송 기록을 만든 상태, `pending`은 PostgreSQL 영구 접수 완료를 뜻하며 두 상태 모두 클라이언트가 지급 완료를 확인한 상태는 아니다. 응답 유실이나 지연으로 PostgreSQL에는 이미 `succeeded`가 저장되어 있을 수 있다. 클라이언트는 `succeeded`의 결과를 확인한 뒤 지급 완료로 표시한다.
 
 ```json
 {"type":"cast.catch","request_id":"371e31d6-d166-48c6-8be3-1882407828ea","cast_id":"991dbe42-e6fb-4105-a562-f80e9bbef64f"}
@@ -109,7 +111,7 @@ Redis를 공유 월드 저장소로 사용한다. PostgreSQL에 실시간 위치
 | 경로 | 동작 |
 | --- | --- |
 | `POST /internal/v1/game/auth` | `{access_token}`을 기존 인증 서비스로 확인. `user_id`, `display_name`, `session_id`, `expires_at`, `session_expires_at`, `fishing_enabled` 반환 |
-| `POST /internal/v1/game/commands` | 검증된 업무 명령 영구 접수, 접수 commit 후 `202` 반환 |
+| `POST /internal/v1/game/commands` | 검증된 업무 명령 영구 접수. commit 후 `pending`이면 `202`, `succeeded` 또는 `failed`이면 `200` 반환 |
 | `GET /internal/v1/game/commands/{command_id}?user_id=...` | 해당 사용자에게 속한 명령의 저장된 상태와 결과 조회 |
 | `GET /internal/v1/game/commands?user_id=...&cursor=...` | 미확인 명령 최대 100개와 `next_cursor` 반환 |
 | `POST /internal/v1/game/commands/{command_id}/ack` | `{user_id}`와 소유자를 대조하고 최종 결과 수신 확인 기록 |
@@ -167,7 +169,7 @@ submitting → pending → succeeded
                          → 재시도 대기 → succeeded / failed
 ```
 
-처리기는 0.2 s 간격으로 대기 명령을 찾는다. DB 오류와 보상 카탈로그 없음은 `pending`을 유지하며 0.5 s부터 최대 30 s 간격으로 재시도한다. 지급 대상 없음은 `failed`다. 이전 worker의 늦은 실패 기록이 다른 worker의 최신 재시도 시각을 덮지 않도록 시도 횟수와 이전 시각을 비교한다.
+처리기는 처리할 작업이 없으면 0.2 s 대기한 뒤 다시 찾는다. DB 오류와 보상 카탈로그 없음은 `pending`을 유지하며 0.5 s부터 최대 30 s 간격으로 재시도한다. 지급 대상 없음은 `failed`다. 이전 worker의 늦은 실패 기록이 다른 worker의 최신 재시도 시각을 덮지 않도록 시도 횟수와 이전 시각을 비교한다.
 
 Redis 제출기는 FastAPI의 200/202를 확인할 때까지 재전송하며 최대 대기 간격은 30 s다. 내부 계약의 409/422나 서비스 키 오류도 성공/지급 실패로 꾸미지 않고 재시도하므로 구성 또는 프로토콜을 수정해야 한다. 별도 격리 큐는 없다. 전체 미전달 요청 10,000건, 사용자별 32건을 넘으면 `COMMAND_BUSY`로 새 제출을 거절한다. 영구 접수 확인 후 슬롯을 반환한다. 이 한도는 저장소의 실제 메모리나 디스크 여유를 보장하지 않는다.
 
@@ -211,42 +213,7 @@ Redis에만 존재하고 FastAPI에 아직 접수되지 않은 명령은 Postgre
 
 기존 `world_presences`, `fishing_attempts`와 보상 이력은 첫 전환에서 자동 삭제하지 않는다. 기존 완료 결과의 조회 범위와 신규 명령 처리 경계를 구분한다. 되돌릴 때 신규 접수 명령이 유실되거나 두 처리 경로가 중복 지급하지 않도록 접수 중단, 대기 명령 확인과 버전 복구 절차를 검증한다.
 
-### 로컬 전체 구성
-
-Docker Desktop과 uv를 준비하고 저장소 루트에서 실행한다. 새 DB에 카탈로그만 넣으며 시연용 아이템은 지급하지 않는다.
-
-```powershell
-uv run --frozen python scripts/new-local-game-env.py
-docker compose --env-file .private/game-local.env up --build --detach --wait
-docker compose --env-file .private/game-local.env exec -T backend /app/.venv/bin/python -m inventory.infrastructure.seed --catalog-only
-```
-
-`http://127.0.0.1:18080/register`에서 가입하고 `/v1/play`에 접속한다. NGINX가 WebSocket 연결을 두 게임 서버로 배분하며 Redis가 월드를 공유한다. `/internal/`은 공개 프록시에서 차단한다. PostgreSQL과 Redis, 업무 API와 개별 게임 포트는 호스트에 공개하지 않는다. 컨테이너 재생성 시 내부 DNS를 5 s 주기로 다시 조회한다.
-
-설정 생성기는 기존 파일을 덮어쓰지 않는다. `.private/game-local.env`를 보존하며 PostgreSQL 볼륨을 재사용하는 동안 비밀번호를 임의 재생성하지 않는다. Compose의 일반 종료 명령은 `docker compose --env-file .private/game-local.env down`이며 볼륨은 보존한다.
-
-### 설정과 변경 위치
-
-| 설정 또는 코드 | 역할 |
-| --- | --- |
-| `GAME_BACKEND_URL`, `GAME_SERVICE_KEY` | 게임 서버의 내부 API 주소와 별도 32바이트 이상 서버 인증 값 |
-| `GAME_REDIS_URL`, `GAME_REDIS_PREFIX` | 공유 Redis 주소와 동일 월드를 구분하는 접두사 |
-| `GAME_MAX_PENDING_SUBMISSIONS`, `GAME_MAX_USER_PENDING_SUBMISSIONS` | 미전달 명령 전체/사용자별 상한, 기본 10000/32 |
-| `WEB_ORIGIN` | 브라우저의 정확한 출처. 경로나 끝 슬래시 없이 지정 |
-| `GAME_WEBSOCKET_URL` | 브라우저가 접속할 공개 WebSocket URL. Compose에서는 `/v1/ws/world` |
-| `DATABASE_URL`, `DATABASE_PASSWORD` | 업무 DB 연결. Compose는 비밀번호를 별도 값으로 전달하여 URL 예약 문자를 보존 |
-| `GAME_COMMAND_WORKER_ENABLED` | 업무 처리기 실행 여부, 기본 true. false는 접수만 유지하며 자동 완료되지 않음 |
-| `src/game_server/world.py` | Redis 접속 세대, 이동, 투척 판정과 공유 쿨다운 |
-| `src/game_backend/worker.py` | 영구 접수한 보상의 트랜잭션 처리 |
-| `src/static/game/fishing.js` | 접수 확인 중/처리 중/완료 표시와 결과 ACK |
-
-직접 Python으로 실행할 때는 업무 앱에 `.env.local`을 준비하고, 게임 서버 환경은 실행 셸에 별도로 설정한다. 게임 앱은 `.env.local`을 자동으로 읽지 않는다. 업무 앱은 `uv run uvicorn main:app --app-dir src --port 8000`, 게임 앱은 `uv run uvicorn game_main:app --app-dir src --port 8001`로 실행한다. 두 번째 게임 앱은 같은 Redis/접두사와 다른 포트를 사용한다.
-
-### 데이터와 버전 복구
-
-추가 테이블은 `game_commands`이며 기존 테이블을 삭제하거나 데이터를 옮기지 않는다. 시작 시 기존 `Base.metadata.create_all` 방식으로 추가 테이블을 만든다. 이 방식은 이후의 컬럼 변경 마이그레이션을 자동 처리하지 않으므로 후속 스키마 변경은 별도 마이그레이션이 필요하다.
-
-이전 통합 버전으로 되돌릴 때는 게임 서버의 새 접수를 중단하고 Redis 미전달 큐 및 `game_commands.status='pending'`을 확인한다. 미완료 요청이 있으면 업무 처리기를 유지해 완료하거나 명시적인 처리 정책을 정해야 한다. 새 처리기를 중단한 채 과거 버전만 실행하면 pending이 영원히 남는다. DB 백업과 Redis AOF, 업로드 이미지 볼륨을 보존하고 이전 앱 버전으로 전환한다. 기존 버전은 새 결과 통지 프로토콜을 모르므로 클라이언트도 함께 되돌린다. 이 분기 자체는 사용자 결정에 따라 main에 병합하거나 PR을 만들지 않는다.
+로컬 전체 구성, 환경 설정, 직접 Python 실행과 데이터/버전 복구 절차는 [로컬 실행과 데이터 복구](../operations/local-run.md)에 모았다. 장애 지점별 재처리 순서는 [장애 복구 흐름](../flows/recovery.md)을 참고한다.
 
 ## 참고
 
