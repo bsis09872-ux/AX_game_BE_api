@@ -123,47 +123,25 @@ _※ 낚시 화면과 서버 연결은 [클라이언트 README](src/client/READM
 
 ## 실행 방법
 
-### 준비
+이 브랜치는 기존 프로젝트를 확장한 게임 서버 분리 구현입니다. `feature/coco/game-backend-separation`에만 유지하며 main PR이나 병합을 하지 않습니다. [기획 명세](docs/game-backend-separation/README.md), [기술 명세와 실행 구성](docs/game-backend-separation/technical-spec.md), [실제 검증 기록](docs/game-backend-separation/verification.md)을 함께 확인합니다.
 
-Python 3.13과 [uv](https://docs.astral.sh/uv/)가 필요합니다. PostgreSQL을 준비하고 `catchbid` 같은 빈 데이터베이스를 만듭니다. Docker를 쓴다면 예를 들어 다음과 같이 띄웁니다.
+Docker Desktop과 uv를 준비하고 저장소 루트에서 실행합니다. 업무 FastAPI, 게임 서버 두 개, Redis, PostgreSQL과 NGINX를 함께 실행합니다.
 
-```bash
-# 127.0.0.1로 묶어서 DB 포트가 외부에 열리지 않게 한다
-docker run --name catchbid-pg -e POSTGRES_PASSWORD=비밀번호 -e POSTGRES_DB=catchbid -p 127.0.0.1:5432:5432 -d postgres
+```powershell
+uv run --frozen python scripts/new-local-game-env.py
+docker compose --env-file .private/game-local.env up --build --detach --wait
+docker compose --env-file .private/game-local.env exec -T backend /app/.venv/bin/python -m inventory.infrastructure.seed --catalog-only
 ```
 
-- `.env.example`을 `.env.local`로 복사하고 아래 두 값만 채우면 됩니다. 나머지 설정은 기본값이 있습니다.
-  - `DATABASE_URL`: `postgresql+asyncpg://사용자:비밀번호@127.0.0.1:5432/catchbid`
-  - `JWT_SECRET_KEY`: 토큰 서명용 무작위 값 (32바이트 이상)
+설정 파일은 한 번만 생성하고 보존합니다. 생성기는 기존 파일을 덮어쓰지 않습니다. 시드는 기본 카탈로그만 준비하며 사용자 아이템을 임의 지급하지 않습니다.
 
-### 실행
+| 주소 | 내용 |
+| --- | --- |
+| `http://127.0.0.1:18080/register` | 회원가입 |
+| `http://127.0.0.1:18080/login` | 로그인 |
+| `http://127.0.0.1:18080/v1/play` | 게임 WebSocket에 연결하는 낚시 화면 |
+| `http://127.0.0.1:18080/inventory` | 내 가방 |
+| `http://127.0.0.1:18080/auctions` | 기존 경매 화면 |
+| `http://127.0.0.1:18080/docs` | 공개 API 문서 |
 
-프로젝트 루트에서 실행합니다. `--app-dir src`는 `src`를 모듈 검색 경로에 추가합니다. 처음 켤 때 테이블이 자동으로 만들어집니다.
-
-```bash
-uv sync
-uv run uvicorn main:app --app-dir src --reload
-```
-
-이미 `src` 폴더에 있다면 다음 명령으로 실행합니다.
-
-```bash
-uv run uvicorn main:app --reload
-```
-
-서버를 켜면 브라우저에서 확인할 수 있습니다.
-
-| 주소                              | 내용              |
-| --------------------------------- | ----------------- |
-| `http://127.0.0.1:8000/login`     | 로그인과 회원가입 |
-| `http://127.0.0.1:8000/v1/play`   | 낚시 클라이언트   |
-| `http://127.0.0.1:8000/inventory` | 내 가방           |
-| `http://127.0.0.1:8000/auctions`  | 경매장            |
-| `http://127.0.0.1:8000/docs`      | API 문서(Swagger) |
-| `http://127.0.0.1:8000/health`    | 상태 확인         |
-
-기본 아이템 카탈로그가 필요하면 앱을 한 번 켜서 테이블이 만들어진 뒤 저장소 루트에서 시드를 실행합니다.
-
-```bash
-PYTHONPATH=src uv run python -m inventory.infrastructure.seed
-```
+종료할 때는 `docker compose --env-file .private/game-local.env down`을 사용합니다. DB와 Redis, 업로드 이미지 볼륨은 보존됩니다. Python 프로세스로 직접 실행하는 방법과 비밀 설정, 업데이트 및 데이터 복구 조건은 기술 명세에 설명합니다. 운영 배포는 수행하지 않았습니다.

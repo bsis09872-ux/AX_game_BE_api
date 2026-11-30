@@ -1,6 +1,6 @@
 # 게임 서버 분리 검증 명세
 
-기준일: 2026-11-30. 현재 상태: 검증 계획. 아래 테스트는 아직 실행하지 않았으며 통과 결과가 아니다.
+기준일: 2026-11-30. 아래 표는 검증 기준이며 실제 수행 범위와 결과는 마지막 절에 구분해서 기록한다. 모든 계획 항목을 실행한 것으로 해석하지 않는다.
 
 ## 검증 환경
 
@@ -109,4 +109,41 @@
 
 ## 실제 결과
 
-미실행. 구현 후 실제 수행한 명령, 버전, 통과와 실패, 증거 위치를 이 절에 기록한다. 기존 통합 검증 스크립트의 과거 결과를 이번 분리 결과로 재사용하지 않는다.
+2026-11-30 로컬 Windows와 Docker Desktop에서 수행했다. 작업 브랜치는 `feature/coco/game-backend-separation`이며 사용자의 요청에 따라 main PR과 병합을 수행하지 않는다. 테스트가 만든 DB와 Redis 접두사만 사용했다.
+
+| 실행 | 결과와 확인 범위 |
+| --- | --- |
+| `node --test scripts/check-fishing-client.mjs` | 21개 통과. 접수/완료 구분, 대기 중 이동, 동일 ID 재조회, 늦은 응답과 계정 변경, 화면 반영 후 ACK, 재시도와 전송 제한 |
+| `uv run --frozen python scripts/test-game-commands.py --database` | 단위 5개 및 실제 PostgreSQL 시나리오 통과. 동시 8회 접수/4 worker 단일 지급, item/event/result rollback, 결과 재조회/ACK, 카탈로그 복구, 세션/사용자 거절, 처리 취소와 재처리, 107건 페이지 조회, 이전 실패 기록이 최신 backoff를 덮지 않음 |
+| `uv run --frozen python scripts/test-redis-world.py` | 실제 Redis와 게임 앱의 10개 검증 그룹 통과. 두 저장소 클라이언트 공유, 30명 입장 경합, 이동/접속 세대, 쿨다운, 단일 제출, 응답 유실과 lease 경합, 미전달 상한, 입력 오류, 업무 지연 중 ping과 task 정리 |
+| `uv run --frozen python scripts/verify-game-separation.py` | 12개 통합 시나리오 통과. 두 게임 프로세스와 두 업무 프로세스, 게임의 DB 설정 없이 실행, 서로 다른 서버의 상태 공유, 영구 접수 후 게임 프로세스 종료/다른 서버 복구, 중복 지급 방지, 웹 회귀와 세션 폐기 |
+| `uv run --frozen --with playwright python scripts/verify-game-browser.py` | Chrome 158.0.8127.38의 실제 계정 2개, 7개 검사 통과. 이동/외형 공유, 키보드 이동, 투척/입질/지급, 인벤토리 일치, 본문 전환의 소켓 정리/복귀, 390 px 가로 넘침 없음. 페이지/콘솔 오류와 실패 정적 리소스 0건 |
+| `docker compose ... up --build --detach --wait` | Linux Python 3.13.11의 새 이미지 설치/빌드와 6개 서비스 시작 및 health 확인. PostgreSQL 17.11, Redis 7.4.12 |
+| `python -m inventory.infrastructure.seed --catalog-only` | 새 카탈로그 13개, 사용자 아이템 0개. 재실행은 기존 카탈로그를 덮어쓰지 않음 |
+| `uv run --frozen python scripts/verify-game-storage.py` | PostgreSQL dump/restore 후 회원 6건, 아이템 3건, 이력 3건, 명령 3건의 수와 행 내용 해시 일치. Redis AOF의 정상 재시작 보존, 앱 컨테이너 재생성 후 DB 보존 및 gateway HTTP 복구 |
+| `uv run --frozen python scripts/verify-domain-boundaries.py` | 도메인 비순환, 새 프로세스 import, 관리자 라우터 소유와 중복 경로 검사 통과 |
+| 문법과 diff 검사 | Python compileall, 게임 JS 문법, git diff 공백 검사 통과 |
+
+NGINX의 `/v1/ws/world` 101 응답 로그에서 서로 다른 두 게임 upstream으로 연결된 것을 대조했다. 브라우저 QA의 1.5 s 지연은 서버가 보낸 결과의 브라우저 전달을 늦춘 조건이며 백엔드 처리 속도 측정이 아니다. 지연 중에도 이동하고, 결과를 실제 표시한 뒤에만 `command.ack`를 보낸 것을 확인했다.
+
+통합 검증에서 발견한 로그인 쿠키 누락 시 종료 코드와 교체된 접속의 이동 처리 종료 코드를 수정했다. 현재 누락 인증은 4401, 새 접속으로 대체된 연결은 4409이며 해당 회귀 검증도 통과했다. 배포 구성 리뷰에서 컨테이너 DNS 재조회와 DB 비밀번호의 URL 예약 문자 보존도 보강했다.
+
+### 재현 조건
+
+`test-game-commands.py --database`에는 loopback 주소와 `catchbid_split_qa`로 시작하는 QA `DATABASE_URL`을 환경에 지정해야 한다. 해당 스크립트는 별도 임시 DB를 만들고 제거한다. `test-redis-world.py`는 기본 `redis://127.0.0.1:16389/0`에서 임의 QA 접두사만 사용한다. `verify-game-separation.py`는 기본 PostgreSQL 관리 주소 `postgresql://postgres@127.0.0.1:55439/postgres`와 같은 Redis를 사용하며 외부 호스트를 거절한다.
+
+브라우저와 저장 검증에는 별도 `catchbid-split-qa` Compose 구성을 사용한다. 설정 생성기를 `--output .private/game-separation-qa/compose.env --port 18089`로 실행하고 해당 env 파일과 `-p catchbid-split-qa`를 Compose에 전달한다. 브라우저 검증은 공개 API로 `qa_sep_` 계정을 만들므로 QA DB에만 실행한다. 저장 검증은 `-qa`로 끝나는 Compose 프로젝트만 허용하며 임시 복원 DB를 제거한다.
+
+실행 원본과 임시 로그는 `.private/game-separation-qa/`에 보관한다. `result.json`, `browser/result.json`, `storage-result.json`은 각 검증 범위의 결과이며 실제 비밀 설정은 공개 문서에 복사하지 않는다.
+
+### 화면 증거
+
+![접수 확인 중에도 이동하는 두 플레이어](../screenshots/game-backend-separation/pending-desktop.png)
+
+![트랜잭션 완료 후 아이템 표시](../screenshots/game-backend-separation/completed-desktop.png)
+
+[390 px 화면](../screenshots/game-backend-separation/mobile-390.png)
+
+### 확인하지 않은 범위
+
+운영 배포, 실제 운영 데이터의 복원, 이전 통합 버전으로의 실제 롤백, Redis 복제/자동 장애 조치와 대규모 부하 시험은 수행하지 않았다. Redis AOF 확인은 정상 재시작이며 전원 손실 시험이 아니다. CPU, 메모리, p50/p95 지연, 전체 SQL 처리량과 비용 절감률은 미측정이다. 게임 서버의 PostgreSQL 월드 쓰기 제거와 두 프로세스의 공유 동작을 확인한 범위로 결과를 해석한다.
