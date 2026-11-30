@@ -11,13 +11,24 @@ export class Fishing {
         this.cooldownUntil = 0;
         this.note = "";
         this.noteUntil = 0;
+        this.unresolved = new Set();
+        this.received = new Map();
+        this.confirmed = new Set();
+        this.shownItems = new Set();
+        this.resultQueue = [];
+        this.acknowledging = new Set();
+        this.ackRetryTimers = new Map();
+        this.nextAckAt = 0;
+        this.generation = 0;
+        this.requestInFlight = false;
+        signal.addEventListener("abort", () => this.clearAckTimers(), { once: true });
     }
 
     get elapsed() {
         return this.clock - this.since;
     }
     get canMove() {
-        return !["preparing", "reeling", "caught"].includes(this.state);
+        return !["preparing", "caught"].includes(this.state);
     }
     get cooldownLeft() {
         return Math.max(0, Math.ceil((this.cooldownUntil - Date.now()) / 1000));
@@ -36,7 +47,7 @@ export class Fishing {
 
     cancel() {
         // 결과가 불확실한 시도는 이동해도 보존하여 같은 ID로 조회한다.
-        if (["uncertain", "reeling"].includes(this.state)) return;
+        if (this.activeResult || ["uncertain", "reeling", "submitting", "pending"].includes(this.state)) return;
         this.cancelAttempt();
         this.bobber = null;
         this.setState("idle");
@@ -50,29 +61,31 @@ export class Fishing {
     }
 
     disconnect() {
-        if (["reeling", "uncertain", "caught"].includes(this.state)) return;
+        if (this.activeResult || ["reeling", "submitting", "pending", "uncertain", "caught"].includes(this.state)) return;
         this.castId = null;
         this.bobber = null;
         this.setState("idle");
     }
 
     async cast() {
+        if (this.unresolved.size || this.resultQueue.length || this.state === "caught") return;
         this.bobber = this.castTarget();
         if (!this.bobber) return;
         this.setState("preparing");
         const id = crypto.randomUUID();
+        const generation = this.generation;
         try {
             this.connectionId = await this.network.synchronize();
-            if (this.state !== "preparing" || this.signal.aborted) return;
+            if (generation !== this.generation || this.state !== "preparing" || this.signal.aborted) return;
             this.castId = id;
             const attempt = await this.api.beginCast(id, this.connectionId);
-            if (this.signal.aborted) return;
+            if (this.signal.aborted || generation !== this.generation) return;
             if (this.castId !== id || this.state !== "preparing") return;
             this.biteDeadline = attempt.biteDeadline;
             this.cooldownUntil = Date.now() + 10000;
             this.setState("casting");
         } catch (error) {
-            if (this.signal.aborted || this.state !== "preparing") return;
+            if (this.signal.aborted || generation !== this.generation || this.state !== "preparing") return;
             this.cancelAttempt();
             this.bobber = null;
             this.cooldownUntil = Date.now() + (error.retryAfter || 0) * 1000;
@@ -87,19 +100,25 @@ export class Fishing {
 
     again() {
         if (this.state !== "caught") return;
+        this.activeResult = null;
         this.caught = null;
         this.castId = null;
         this.bobber = null;
         this.setState("rodOut");
+        this.showNextResult();
+        if (this.state === "rodOut" && this.unresolved.size) {
+            this.castId = this.unresolved.values().next().value;
+            this.setState("pending");
+        }
     }
 
     act() {
+        if (["uncertain", "submitting", "pending"].includes(this.state)) return void this.reel(true);
         if (!this.enabled)
             return this.flash(
                 "낚시 보상이 비활성화되어 있습니다. 이동과 캐릭터 선택은 가능합니다.",
             );
 
-        if (this.state === "uncertain") return void this.reel();
         if (!this.network.connected) return this.flash("낚시터에 연결 중입니다.");
 
         switch (this.state) {
@@ -125,6 +144,7 @@ export class Fishing {
 
     update(delta) {
         this.clock += delta;
+        this.showNextResult();
         if (this.state === "casting" && this.elapsed >= 550) {
             this.setState("waiting");
         } else if (this.state === "waiting" && performance.now() >= this.biteDeadline) {
@@ -133,27 +153,159 @@ export class Fishing {
             this.bobber = null;
             this.cancelAttempt();
             this.setState("missed", "놓쳤어요. 다시 던져 보세요.");
-        } else if (this.state === "reeling" && this.elapsed >= 700 && this.caught) {
-            this.setState("caught");
         }
     }
 
-    async reel() {
-        // 상태를 먼저 바꾸어 클릭 연타가 지급 요청 여러 건으로 이어지지 않게 한다.
-        this.setState("reeling");
+    async reel(checkOnly = this.state === "uncertain") {
+        if (this.requestInFlight || !this.castId) return;
+        const id = this.castId, generation = this.generation, userId = this.player.id;
+        this.requestInFlight = true;
+        this.unresolved.add(id);
+        this.setState(checkOnly ? "uncertain" : "reeling");
         try {
-            const item = await this.api.catchItem(this.castId);
+            let command;
+            if (checkOnly) {
+                try { command = await this.api.getCommand(id); }
+                catch (error) {
+                    if (!["NOT_FOUND", "COMMAND_NOT_FOUND"].includes(error.code)) throw error;
+                    command = await this.api.catchItem(id);
+                }
+            } else command = await this.api.catchItem(id);
             this.signal.throwIfAborted();
-            this.caught = item;
+            if (generation !== this.generation || String(userId) !== String(this.player.id)) return;
+            // 완료 패킷이 reply보다 먼저 도착해도 상태를 이전 단계로 돌리지 않는다.
+            if (this.received.has(id) || this.confirmed.has(id)) return;
+            if (["pending", "succeeded", "failed"].includes(command.status))
+                this.handleCommand({ ...command, command_id: id, user_id: userId });
+            else if (!["pending", "caught"].includes(this.state)) this.setState("submitting");
         } catch (error) {
-            if (this.signal.aborted) return;
+            if (this.signal.aborted || generation !== this.generation || this.received.has(id)) return;
             this.bobber = null;
             this.cooldownUntil = Date.now() + (error.retryAfter || 0) * 1000;
+            if (!error.uncertain) this.unresolved.delete(id);
+            if (this.state === "caught") return;
             this.setState(
                 error.uncertain ? "uncertain" : "missed",
                 error.message || "결과를 확인하지 못했습니다. 인벤토리를 확인해 주세요.",
             );
+        } finally {
+            if (generation === this.generation) this.requestInFlight = false;
         }
+    }
+
+    handleCommand(command) {
+        if (this.signal.aborted || String(command.user_id) !== String(this.player.id)) return;
+        const id = command.command_id;
+        if (!id || !["submitting", "pending", "succeeded", "failed"].includes(command.status)) return;
+        if (this.confirmed.has(id)) { this.acknowledge(id); return; }
+        if (this.received.has(id)) return;
+        if (["submitting", "pending"].includes(command.status)) {
+            this.unresolved.add(id);
+            if (!["caught", "preparing", "casting", "waiting", "bite"].includes(this.state)) {
+                this.castId = id;
+                this.bobber = null;
+                this.setState(command.status);
+            }
+            return;
+        }
+        const item = command.result;
+        if (command.status === "succeeded" && (!item?.id || !item.definition)) return;
+        this.unresolved.delete(id);
+        this.received.set(id, command);
+        if (item && this.shownItems.has(String(item.id))) {
+            this.confirmed.add(id);
+            this.acknowledge(id);
+            return;
+        }
+        this.resultQueue.push(command);
+        this.showNextResult();
+    }
+
+    showNextResult() {
+        if (this.signal.aborted || this.activeResult || !this.resultQueue.length ||
+            ["caught", "preparing", "casting", "waiting", "bite"].includes(this.state)) return;
+        const command = this.resultQueue.shift();
+        if (command.status === "succeeded" && this.shownItems.has(String(command.result.id))) {
+            this.confirmed.add(command.command_id);
+            this.acknowledge(command.command_id);
+            this.showNextResult();
+            return;
+        }
+        this.activeResult = command;
+        this.castId = command.command_id;
+        this.bobber = null;
+        if (command.status === "succeeded") {
+            const item = command.result;
+            // 카탈로그 id가 인벤토리 인스턴스 id를 덮어쓰지 않게 한다.
+            this.caught = { ...item.definition, id: item.id };
+            this.setState("caught");
+        } else {
+            this.setState("missed", command.error?.message || "아이템 지급을 완료하지 못했습니다.");
+        }
+    }
+
+    // Phaser 화면이 성공 창 또는 실패 안내를 실제 반영한 뒤 호출한다.
+    confirmVisibleResult() {
+        if (!this.activeResult || this.signal.aborted) return;
+        const { command_id: id, status } = this.activeResult;
+        if (status === "succeeded") this.shownItems.add(String(this.activeResult.result.id));
+        this.confirmed.add(id);
+        this.acknowledge(id);
+        if (status === "failed") this.activeResult = null;
+    }
+
+    acknowledge(id, attempt = 0) {
+        if (this.signal.aborted || this.acknowledging.has(id) || this.ackRetryTimers.has(id)) return;
+        // 복구된 결과가 많아도 이동 패킷과 함께 소켓 전송 제한을 넘지 않는다.
+        const now = performance.now(), sendAt = Math.max(now, this.nextAckAt);
+        this.nextAckAt = sendAt + 200;
+        if (sendAt > now) {
+            this.ackRetryTimers.set(id, setTimeout(() => {
+                this.ackRetryTimers.delete(id);
+                this.sendAcknowledgement(id, attempt);
+            }, sendAt - now));
+        } else this.sendAcknowledgement(id, attempt);
+    }
+
+    sendAcknowledgement(id, attempt) {
+        if (this.signal.aborted) return;
+        const generation = this.generation;
+        this.acknowledging.add(id);
+        void this.api.acknowledge(id).catch(() => {
+            // 같은 상태가 다시 전송되지 않아도 ACK 일시 실패를 복구한다.
+            if (this.signal.aborted || generation !== this.generation || attempt >= 4) return;
+            this.ackRetryTimers.set(id, setTimeout(() => {
+                this.ackRetryTimers.delete(id);
+                this.acknowledge(id, attempt + 1);
+            }, 500 * 2 ** attempt));
+        }).finally(() => {
+            if (generation === this.generation) this.acknowledging.delete(id);
+        });
+    }
+
+    clearAckTimers() {
+        for (const timer of this.ackRetryTimers.values()) clearTimeout(timer);
+        this.ackRetryTimers.clear();
+    }
+
+    resetIdentity() {
+        this.generation++;
+        this.clearAckTimers();
+        this.nextAckAt = 0;
+        this.requestInFlight = false;
+        this.unresolved.clear();
+        this.received.clear();
+        this.confirmed.clear();
+        this.shownItems.clear();
+        this.resultQueue.length = 0;
+        this.acknowledging.clear();
+        this.activeResult = null;
+        this.castId = null;
+        this.caught = null;
+        this.bobber = null;
+        this.cooldownUntil = 0;
+        this.noteUntil = 0;
+        this.setState("idle");
     }
 
     castTarget() {
@@ -182,7 +334,7 @@ export class Fishing {
 
     prompt() {
         if (this.clock < this.noteUntil) return this.note;
-        if (!this.enabled) return "낚시 보상 비활성 / WASD, 방향키로 이동";
+        if (!this.enabled && ["idle", "rodOut"].includes(this.state)) return "낚시 보상 비활성 / WASD, 방향키로 이동";
         if (this.cooldownLeft && ["rodOut", "missed"].includes(this.state))
             return `${this.cooldownLeft}초 뒤 다시 던질 수 있어요.`;
 
@@ -192,7 +344,9 @@ export class Fishing {
                 : "WASD, 방향키로 호숫가까지 이동",
             rodOut: "클릭 또는 스페이스: 찌 던지기",
             preparing: "투척 준비 중…",
-            uncertain: "응답을 확인하지 못했습니다. 결과 확인을 눌러 주세요.",
+            uncertain: "응답을 확인하지 못했습니다. 클릭 또는 스페이스로 결과 확인",
+            submitting: "지급 요청 접수 확인 중… 클릭 또는 스페이스로 결과 확인",
+            pending: "아이템 지급 처리 중… 이동할 수 있습니다.",
             casting: "찌를 던지는 중…",
             waiting: "입질을 기다리세요. 느낌표가 뜨면 클릭!",
             bite: "지금 클릭!",

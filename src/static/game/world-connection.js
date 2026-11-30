@@ -1,7 +1,11 @@
 import { ensureSession } from "../auth-session.js";
 
-// 페이지가 소켓/재접속/하트비트 수명을 소유한다. HTTP 지급 요청은 재접속으로 재전송하지 않는다.
-export function createWorldConnection({ player, room, signal, navigate, status, onDisconnect }) {
+// 페이지가 소켓, 명령 대기, 재접속과 하트비트 수명을 소유한다.
+export function createWorldConnection({
+    player, room, signal, navigate, status, onDisconnect,
+    onCommandStatus = () => {}, onIdentityChange = () => {},
+    wsUrl, requestTimeout = 8000,
+}) {
     let socket, retryTimer, heartbeat;
     let sequence = 0,
         acknowledged = -1,
@@ -11,14 +15,21 @@ export function createWorldConnection({ player, room, signal, navigate, status, 
     let stopped = false;
     const others = new Map();
     const waiting = new Set();
+    const requests = new Map();
+
+    function connectionError(message) {
+        return Object.assign(new Error(message), { uncertain: true });
+    }
 
     function setStatus(text) {
         status.dataset.networkStatus = text;
     }
 
     function clearWaiters() {
-        for (const waiter of waiting) waiter.reject(new Error("낚시터 연결을 확인해 주세요."));
+        for (const waiter of waiting) waiter.reject(connectionError("낚시터 연결을 확인해 주세요."));
         waiting.clear();
+        for (const waiter of requests.values()) waiter.reject(connectionError("연결이 끊겼습니다. 같은 요청의 결과를 다시 확인해 주세요."));
+        requests.clear();
     }
 
     function sendMove() {
@@ -44,18 +55,24 @@ export function createWorldConnection({ player, room, signal, navigate, status, 
         setStatus("연결 중…");
         const protocol = location.protocol === "https:" ? "wss:" : "ws:";
         lastReply = performance.now();
-        socket = new WebSocket(`${protocol}//${location.host}/v1/ws/world`);
+        const current = new WebSocket(wsUrl || `${protocol}//${location.host}/v1/ws/world`);
+        socket = current;
 
-        socket.onopen = () => {
+        current.onopen = () => {
+            if (current !== socket || stopped || signal.aborted) return;
             lastReply = performance.now();
-            socket.send(JSON.stringify({ type: "hello", room, skin: player.skin }));
+            current.send(JSON.stringify({ type: "hello", room, skin: player.skin }));
         };
 
-        socket.onmessage = (event) => {
-            if (signal.aborted) return;
+        current.onmessage = (event) => {
+            if (current !== socket || signal.aborted || stopped) return;
             lastReply = performance.now();
-            const message = JSON.parse(event.data);
+            let message;
+            try { message = JSON.parse(event.data); }
+            catch { current.close(1008); return; }
+            if (!message || typeof message !== "object") { current.close(1008); return; }
             if (message.type === "welcome") {
+                const previousUser = player.id;
                 connectionId = message.connection_id;
                 sequence = 0;
                 acknowledged = -1;
@@ -64,11 +81,27 @@ export function createWorldConnection({ player, room, signal, navigate, status, 
                 player.y = message.y;
                 player.walking = false;
                 player.id = message.id;
+                if (previousUser != null && String(previousUser) !== String(message.id))
+                    onIdentityChange(message.id, previousUser);
                 sendMove();
+            } else if (message.type === "reply") {
+                const waiter = requests.get(message.request_id);
+                if (!waiter) return;
+                if (message.ok === true) waiter.resolve(message.data);
+                else {
+                    const error = message.error || {};
+                    waiter.reject(Object.assign(new Error(error.message || "요청을 처리하지 못했습니다."), {
+                        code: error.code,
+                        retryAfter: Number(error.retry_after) || 0,
+                        uncertain: Boolean(error.uncertain) || ["BACKEND_UNAVAILABLE", "WORLD_UNAVAILABLE", "COMMAND_BUSY"].includes(error.code),
+                    }));
+                }
+            } else if (message.type === "command.status") {
+                if (connectionId && String(message.user_id) === String(player.id)) onCommandStatus(message);
             } else if (message.type === "state") {
                 const present = new Set();
                 for (const remote of message.players) {
-                    if (remote.id === player.id) {
+                    if (String(remote.id) === String(player.id)) {
                         acknowledged = Math.max(acknowledged, remote.seq);
                         continue;
                     }
@@ -101,7 +134,8 @@ export function createWorldConnection({ player, room, signal, navigate, status, 
             }
         };
 
-        socket.onclose = async (event) => {
+        current.onclose = async (event) => {
+            if (current !== socket) return;
             connectionId = null;
             others.clear();
             clearWaiters();
@@ -119,14 +153,14 @@ export function createWorldConnection({ player, room, signal, navigate, status, 
             if (event.code === 4401) {
                 try {
                     const session = await ensureSession(signal);
-                    if (signal.aborted) return;
+                    if (signal.aborted || current !== socket) return;
                     if (!session) {
                         stopped = true;
                         void navigate("/login?expired=1", { replace: true });
                         return;
                     }
                 } catch {
-                    if (signal.aborted) return;
+                    if (signal.aborted || current !== socket) return;
                 }
             }
             setStatus("재연결 중…");
@@ -164,6 +198,29 @@ export function createWorldConnection({ player, room, signal, navigate, status, 
         },
         get connected() {
             return !!connectionId;
+        },
+        request(type, fields = {}) {
+            if (signal.aborted) return Promise.reject(signal.reason);
+            if (!connectionId || socket?.readyState !== WebSocket.OPEN)
+                return Promise.reject(connectionError("낚시터에 연결한 뒤 결과를 확인해 주세요."));
+            if (requests.size >= 32)
+                return Promise.reject(connectionError("처리 중인 요청이 많습니다. 잠시 후 확인해 주세요."));
+            const requestId = crypto.randomUUID();
+            return new Promise((resolve, reject) => {
+                const finish = (callback, value) => {
+                    clearTimeout(timer);
+                    requests.delete(requestId);
+                    callback(value);
+                };
+                const timer = setTimeout(() => finish(reject,
+                    connectionError("응답 확인이 지연되고 있습니다. 같은 요청의 결과를 다시 확인해 주세요.")), requestTimeout);
+                requests.set(requestId, {
+                    resolve: (value) => finish(resolve, value),
+                    reject: (error) => finish(reject, error),
+                });
+                try { socket.send(JSON.stringify({ ...fields, type, request_id: requestId })); }
+                catch { finish(reject, connectionError("요청 전송을 확인하지 못했습니다.")); }
+            });
         },
         async synchronize() {
             const seq = sendMove();

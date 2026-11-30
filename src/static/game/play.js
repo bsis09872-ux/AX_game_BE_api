@@ -11,7 +11,7 @@ import { createWorldConnection } from "./world-connection.js";
 // - 페이지 HTML의 스크립트는 부분 전환 때 다시 실행되지 않으므로, 동작은 initPlayPage로 pages.js에 "play"로 등록한다
 // - 화면을 떠나면(signal) 게임·연결·키 입력·타이머를 모두 정리한다
 // - 로그인은 HttpOnly 쿠키다. 토큰을 JavaScript에 저장하지 않고, fetch·WebSocket에 쿠키가 자동으로 붙는다
-// - 낚시는 POST /v1/play/fishing-results, 골드는 GET /wallet/balance로 쿠키 인증을 사용한다.
+// - 낚시는 게임 WebSocket 명령, 골드는 GET /wallet/balance로 쿠키 인증을 사용한다.
 
 const PHASER_SRC = '/static/vendor/phaser/phaser.min.js';
 let phaserLoading = null;
@@ -291,10 +291,16 @@ export async function createPlayPage({ root, signal, navigate, url = new URL(loc
   const rodTip = () => ({ x: snap(PLAYER.x) + (PLAYER.face > 0 ? 23 : -8), y: snap(PLAYER.y) + 2 });
   const network = createWorldConnection({
     player: PLAYER, room: MAP_NAME, signal, navigate, status: gameEl,
+    wsUrl: gameEl.dataset.wsUrl,
     onDisconnect: () => { keys.clear(); fishing.disconnect(); },
+    onCommandStatus: (command) => fishing.handleCommand(command),
+    onIdentityChange: () => {
+      fishing.resetIdentity(); caught = null; bobber = null;
+      $('catch').classList.add('hidden');
+    },
   });
   const fishing = new Fishing({
-    player: PLAYER, signal, network, api: createFishingApi(signal, navigate),
+    player: PLAYER, signal, network, api: createFishingApi(signal, network),
     world: { map, nearLake, nearestWater },
     enabled: gameEl.dataset.fishingEnabled === 'true',
   });
@@ -334,7 +340,7 @@ export async function createPlayPage({ root, signal, navigate, url = new URL(loc
     PLAYER.walked += distance;
   }
 
-  // DB 공유 서버의 전체 상태를 새 화면의 보간 렌더러에 전달한다.
+  // 여러 게임 서버가 공유하는 전체 상태를 화면의 보간 렌더러에 전달한다.
   const INTERP_DELAY = 150;
   const others = new Map();
   const netEl = $('net'), namesEl = $('names');
@@ -430,6 +436,7 @@ export async function createPlayPage({ root, signal, navigate, url = new URL(loc
   }
 
   function showCatch() {
+    if (!caught || signal.aborted || fishing.state !== 'caught') return;
     const icon = document.createElement('img');
     icon.className = 'px s6';
     icon.alt = '';
@@ -437,8 +444,9 @@ export async function createPlayPage({ root, signal, navigate, url = new URL(loc
     icon.onerror = () => { icon.onerror = null; icon.src = spriteUrl(ITEM_FALLBACK); };
     $('catch-slot').replaceChildren(icon);
     $('catch-name').textContent = caught.name;
-    $('catch-cat').textContent = `${caught.category} · #${caught.id}`;
+    $('catch-cat').textContent = `${caught.category} / #${caught.id}`;
     $('catch').classList.remove('hidden');
+    fishing.confirmVisibleResult();
     refreshGold();
   }
   $('again').addEventListener('click', (e) => {
@@ -544,12 +552,14 @@ export async function createPlayPage({ root, signal, navigate, url = new URL(loc
     clock = fishing.clock; state = fishing.state; since = fishing.since; bobber = fishing.bobber;
     if (state !== before && state === 'waiting' && bobber) splash(bobber.x + 8, bobber.y + 6, 12);
     if (state !== before && state === 'bite') scene.cameras.main.shake(160, 0.008);
+    let newlyCaught = false;
     if (fishing.caught && caught?.id !== fishing.caught.id) {
+      newlyCaught = true;
       const item = fishing.caught;
       caught = { ...item, key: ITEM_FALLBACK };
       void itemTexture(item.icon).then((key) => { if (!signal.aborted && caught?.id === item.id) caught.key = key; });
     }
-    if (state !== before && state === 'caught' && caught) celebrate();
+    if ((state !== before || newlyCaught) && state === 'caught' && caught) celebrate();
     syncOthers();
     followCamera();
     draw();
@@ -644,6 +654,7 @@ export async function createPlayPage({ root, signal, navigate, url = new URL(loc
       place(sp.item.setTexture(caught.key), px + 8, py - 12 - (Math.floor(now / 300) % 2));
     }
     prompt.textContent = promptText();
+    if (fishing.state === 'missed') fishing.confirmVisibleResult();
   }
 
   // ---------- 캐릭터 고르기 ----------

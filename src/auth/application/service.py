@@ -1,7 +1,7 @@
 # 회원가입 저장, 로그인 토큰 발급, 인증 확인과 세션 폐기를 조율한다.
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from auth.application.contracts import (
     PasswordHasher,
@@ -116,18 +116,22 @@ class AuthService:
 
     async def authenticate(self, token: str) -> TokenClaims:
         claims = self.token_codec.decode(token)
-        if self.revoked_sessions is not None and self.revoked_sessions.contains(claims.session_id):
+        session = await self.authenticate_session(claims.user_id, claims.session_id)
+        return replace(claims, session_expires_at=session.expires_at)
+
+    async def authenticate_session(self, user_id: int, session_id: UUID) -> LoginSession:
+        """인증된 게임 서버가 명령을 접수할 때 현재 로그인 세션을 재검사한다."""
+        if self.revoked_sessions is not None and self.revoked_sessions.contains(session_id):
             raise InvalidTokenError()
-        session = await self.sessions.find(claims.session_id)
-        if (session is None or session.user_id != claims.user_id
+        session = await self.sessions.find(session_id)
+        if (session is None or session.user_id != user_id
                 or session.revoked_at is not None
                 or session.expires_at <= datetime.now(timezone.utc)):
             raise InvalidTokenError()
-        claims = replace(claims, session_expires_at=session.expires_at)
-        user = await self.user_reader.find_by_id(claims.user_id)
+        user = await self.user_reader.find_by_id(user_id)
         if user is None or not user.is_active:
             raise InvalidTokenError()
-        return claims
+        return session
 
     async def logout(self, token: str) -> None:
         # 서명과 만료는 검증하되 이미 폐기한 세션의 로그아웃도 재시도할 수 있다.

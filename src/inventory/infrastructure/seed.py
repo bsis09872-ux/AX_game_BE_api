@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import argparse
 import logging
 from datetime import datetime, timezone
 
@@ -67,7 +68,7 @@ DEMO_ITEMS = {
 }
 
 # 시드 주입
-async def run_seed(session: AsyncSession, now: datetime, user_lookup: UserLookup) -> dict[str, int]:
+async def run_seed(session: AsyncSession, now: datetime, user_lookup: UserLookup, *, include_demo_items: bool = True) -> dict[str, int]:
     definition_repository = ItemDefinitionRepository(session)
     item_repository = InventoryItemRepository(session)
 
@@ -93,6 +94,9 @@ async def run_seed(session: AsyncSession, now: datetime, user_lookup: UserLookup
             created_definitions += 1
         # 찾은 것이든 새로 만든 것이든 담는다 (아이템이 이 객체를 가리킨다)
         definitions[code] = definition
+
+    if not include_demo_items:
+        return {'definitions': created_definitions, 'items': 0}
 
     # 2. 소유자 중 활성 사용자만 계약으로 한 번에 조회한다
     #   → owner_id는 users.id FK이기 때문에 없는 번호로 아이템을 만들면 DB가 거절한다
@@ -132,10 +136,13 @@ async def main() -> None:
     from shared.core.logging_config import setup_logging
 
     setup_logging()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--catalog-only', action='store_true', help='카탈로그만 준비하고 시연용 아이템은 지급하지 않는다')
+    args = parser.parse_args()
 
     # 커밋
     async with AsyncSessionLocal() as session:
-        result = await run_seed(session, datetime.now(timezone.utc), build_user_lookup(session))
+        result = await run_seed(session, datetime.now(timezone.utc), build_user_lookup(session), include_demo_items=not args.catalog_only)
         await session.commit()
 
     print(result)

@@ -2,6 +2,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+import os
 # endregion
 
 
@@ -14,7 +15,7 @@ from fastapi.templating import Jinja2Templates
 
 
 # region 데이터베이스 import
-from database import Base, engine
+from database import AsyncSessionLocal, Base, engine
 # endregion
 
 
@@ -59,8 +60,10 @@ from inventory.presentation.router import router as inventory_router
 from inventory.presentation.dependencies import get_inventory_service
 from inventory.presentation.web_router import create_inventory_web_router
 from inventory.wiring import is_fishing_enabled
-from client.web_router import create_client_web_router, create_fishing_api_router, create_opening_router
-from world.presentation.router import router as world_router
+from client.web_router import create_client_web_router, create_opening_router
+from game_backend.presentation.router import router as game_backend_router
+from game_backend.worker import GameCommandWorker
+from game_backend.settings import initialize_game_backend
 # endregion
 
 
@@ -87,6 +90,7 @@ import inventory.infrastructure.models  # noqa: F401
 import wallet.infrastructure.models  # noqa: F401
 import auction.infrastructure.listings.models  # noqa: F401 (임시)
 import world.infrastructure.models  # noqa: F401
+import game_backend.infrastructure.models  # noqa: F401
 # endregion
 
 
@@ -102,9 +106,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     setup_logging()
     # 경매 마감 스케줄러: 5초마다 마감된 매물을 정산·유찰하고 다음 매물을 공개한다.
     auction_scheduler = build_auction_scheduler()
+    command_worker = GameCommandWorker(session_factory=AsyncSessionLocal)
     try:
         # 잘못된 인증 설정으로 요청을 받지 않도록 시작할 때 검증한다.
         initialize_auth()
+        initialize_game_backend()
         get_web_settings()
         # 시작 시점까지 등록된 ORM 모델의 테이블을 준비한다.
         async with engine.begin() as connection:
@@ -112,9 +118,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await upgrade_member_controls(connection)
         # 테이블 준비가 끝난 뒤 시작해야 없는 테이블을 조회하지 않는다.
         auction_scheduler.start()
+        if os.environ.get("GAME_COMMAND_WORKER_ENABLED", "true").lower() in {"true", "1", "yes", "on"}:
+            command_worker.start()
         yield
     finally:
         # DB 연결을 닫기 전에 스케줄러를 먼저 멈춘다. 시작 전에 실패했어도 안전하다.
+        await command_worker.stop()
         await auction_scheduler.stop()
         await engine.dispose()
 
@@ -172,8 +181,7 @@ app.include_router(create_user_web_router(get_current_web_user_id))
 
 # region 도메인 라우터: 인벤토리
 app.include_router(inventory_router, prefix=API_PREFIX)
-if is_fishing_enabled():
-    app.include_router(create_fishing_api_router(get_current_user_id), prefix=API_PREFIX)
+app.include_router(game_backend_router)
 # 가방 화면에 지갑 박스 읽기 함수를 넘긴다 (인벤토리가 wallet을 import하지 않게 main이 연결)
 app.include_router(create_inventory_web_router(get_current_web_user_id, read_wallet_box))
 # endregion
@@ -203,7 +211,6 @@ app.include_router(create_auction_web_router(get_current_web_user_id, require_we
 app.include_router(create_client_web_router(
     get_current_web_user_id, require_web_origin, is_fishing_enabled,
 ), prefix=API_PREFIX)
-app.include_router(world_router)
 app.include_router(create_opening_router())
 
 

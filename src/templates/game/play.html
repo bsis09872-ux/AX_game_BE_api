@@ -19,7 +19,7 @@
 {% block content %}
 {# pages.js의 play 등록이 게임 수명주기를 관리한다. #}
 {% set sprite = url_for('static', path='/sprites') %}
-<div class="game" id="game" data-fishing-enabled="{{ 'true' if fishing_enabled else 'false' }}" data-map="{{ map_name }}">
+<div class="game" id="game" data-fishing-enabled="{{ 'true' if fishing_enabled else 'false' }}" data-map="{{ map_name }}" data-ws-url="{{ game_websocket_url }}">
   <div id="stage"></div>
   <div class="names" id="names"></div>
   <div class="hudbar">
